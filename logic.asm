@@ -1612,11 +1612,12 @@ UpdateEnemies:
 .enemy_loop:
     mov     al, [si]                    ; type
     cmp     al, ETYPE_NONE
-    je      .next_enemy
+    jne     .not_none
+    jmp     .next_enemy
+.not_none:
 
     mov     ah, [si+1]                  ; state
-    mov     bx, [si+2]
-    shr     bx, 8                       ; world_x
+    mov     bx, [si+2]                  ; world_x (whole pixels)
 
     ; Check activation if sleeping (within camera_x + 336)
     cmp     ah, ESTATE_SLEEP
@@ -1624,7 +1625,9 @@ UpdateEnemies:
     mov     dx, [cam_x]
     add     dx, 336
     cmp     bx, dx
-    jg      .next_enemy
+    jle     .wake_up
+    jmp     .next_enemy
+.wake_up:
     mov     byte [si+1], ESTATE_WALK    ; Wake up!
     jmp     .next_enemy
 
@@ -1651,25 +1654,31 @@ UpdateEnemies:
     cmp     byte [si+10], 0
     je      .kill_enemy                 ; Timer finished -> remove Goomba
     cmp     byte [si+10], 8
-    ja      .next_enemy                 ; First ~0.5s: stay squished on ground
+    jbe     .flat_fall
+    jmp     .next_enemy
+.flat_fall:
     add     word [si+4], 0300h          ; Next ~0.5s: fall downward off-screen
     jmp     .next_enemy
+
 .kill_enemy:
     mov     byte [si], ETYPE_NONE
     jmp     .next_enemy
 
 .chk_move:
     cmp     ah, ESTATE_SHELL_ST
-    je      .next_enemy                 ; Stationary shell does not move
+    jne     .do_move
+    jmp     .next_enemy
+.do_move:
 
-    ; Move horizontally
-    mov     ax, [si+2]
-    add     ax, [si+6]
-    mov     [si+2], ax
+    ; Move horizontally (8.8 vx_fp -> whole pixel [si+2] + subpixel [si+11])
+    mov     ax, [si+6]
+    add     [si+11], al
+    mov     al, ah
+    cbw
+    adc     [si+2], ax
 
     ; Check wall collision at front edge
-    mov     bx, ax
-    shr     bx, 8
+    mov     bx, [si+2]
     add     bx, 8
     mov     dx, [si+4]
     shr     dx, 8
@@ -1678,8 +1687,55 @@ UpdateEnemies:
     push    dx
     call    GetTileAtPixel
     call    IsTileSolid
-    jnc     .enemy_grav
+    jnc     .chk_enemy_overlap
     neg     word [si+6]                 ; Bounce/turn at wall
+
+.chk_enemy_overlap:
+    cmp     byte [si+1], ESTATE_WALK
+    jne     .enemy_grav
+    push    cx
+    push    di
+    mov     di, active_enemies
+    mov     cx, MAX_ENEMIES
+.ov_loop:
+    cmp     di, si
+    je      .ov_next
+    cmp     byte [di], ETYPE_NONE
+    je      .ov_next
+    cmp     byte [di+1], ESTATE_SLEEP
+    je      .ov_next
+    cmp     byte [di+1], ESTATE_FLAT
+    je      .ov_next
+
+    mov     ax, [si+2]
+    sub     ax, [di+2]
+    jns     .ov_abs_x
+    neg     ax
+.ov_abs_x:
+    cmp     ax, 15
+    jae     .ov_next
+
+    mov     ax, [si+4]
+    sub     ax, [di+4]
+    jns     .ov_abs_y
+    neg     ax
+.ov_abs_y:
+    cmp     ax, 0E00h
+    jae     .ov_next
+
+    neg     word [si+6]
+    mov     ax, [si+2]
+    cmp     ax, [di+2]
+    jl      .push_left
+    inc     word [si+2]
+    jmp     .ov_next
+.push_left:
+    dec     word [si+2]
+.ov_next:
+    add     di, ENEMY_REC_SIZE
+    loop    .ov_loop
+    pop     di
+    pop     cx
 
 .enemy_grav:
     mov     ax, [si+4]
@@ -1688,7 +1744,6 @@ UpdateEnemies:
     add     word [si+8], GRAVITY_ACCEL
 
     mov     bx, [si+2]
-    shr     bx, 8
     add     bx, 8
     mov     dx, [si+4]
     shr     dx, 8
@@ -1705,7 +1760,6 @@ UpdateEnemies:
     mov     word [si+8], 0
 
 .chk_shell_kills:
-    ; If sliding shell, check overlap with other enemies (+500 each)
     cmp     byte [si+1], ESTATE_SHELL_MV
     jne     .next_enemy
     call    CheckSlidingShellHits
@@ -1714,7 +1768,6 @@ UpdateEnemies:
     add     si, ENEMY_REC_SIZE
     dec     cx
     jnz     .enemy_loop
-
     pop     si
     pop     dx
     pop     cx
@@ -1753,7 +1806,7 @@ CheckSlidingShellHits:
     jns     .abs_x
     neg     ax
 .abs_x:
-    cmp     ax, 0E00h                   ; 14 pixels in 8.8
+    cmp     ax, 14             ; 14 pixels in 8.8
     jae     .next
 
     mov     ax, [si+4]
@@ -1844,7 +1897,6 @@ CheckEntityCollisions:
 
     ; Enemy X check (convert enemy [si+2] from 8.8 fixed point to whole pixels)
     mov     dx, [si+2]
-    shr     dx, 8
     mov     ax, [hero_x_fp]
     sub     ax, dx
     jns     .e_dx
@@ -2105,8 +2157,7 @@ AwardStompChainPoints:
     mov     [popup_val], ax             ; Save exact stomp points (100, 200, 400...)
     mov     byte [popup_type], 3        ; Type 3 = Floating points popup
     mov     byte [popup_timer], 18
-    mov     bx, [si+2]
-    shr     bx, 8                       ; Enemy world X
+    mov     bx, [si+2]                    ; Enemy world X
     mov     [popup_x], bx
     mov     bx, [si+4]
     shr     bx, 8
@@ -3125,7 +3176,6 @@ call    DrawGoalCastleAndBadges
     cmp     byte [si], ETYPE_NONE
     je      .en_next
     mov     ax, [si+2]
-    shr     ax, 8
     sub     ax, [cam_x]
     cmp     ax, -16
     jl      .en_next
@@ -3643,24 +3693,32 @@ str_go_final        db "Final Score:", 0
 str_go_enter        db "Press ENTER for the title", 0
 ; Initial Enemy Table (4 Goombas, 2 Koopas - Section 5.15)
 initial_enemies:
-    ; Goomba 1 at x=160 (A000h)
+    ; Goomba 1 at x=200
     db ETYPE_GOOMBA, ESTATE_SLEEP
-    dw 0A000h, 9000h, -GOOMBA_SPD, 0
+    dw 200, 9000h, -GOOMBA_SPD, 0
     db 0, 0
-    ; Goomba 2 at x=240 (F000h)
+    ; Koopa 1 at x=300
+    db ETYPE_KOOPA, ESTATE_SLEEP
+    dw 300, 9000h, -KOOPA_SPD, 0
+    db 0, 0
+    ; Goomba 2 at x=400 (pipe ke baad)
     db ETYPE_GOOMBA, ESTATE_SLEEP
-    dw 0F000h, 9000h, -GOOMBA_SPD, 0
+    dw 400, 9000h, -GOOMBA_SPD, 0
     db 0, 0
-    ; Koopa 1 at x=208 (D000h)
+    ; Goomba 3 at x=510 (doosre pipe ke paas)
+    db ETYPE_GOOMBA, ESTATE_SLEEP
+    dw 510, 9000h, -GOOMBA_SPD, 0
+    db 0, 0
+    ; Koopa 2 at x=600 (doosre pit se pehle)
     db ETYPE_KOOPA, ESTATE_SLEEP
-    dw 0D000h, 9000h, -KOOPA_SPD, 0
+    dw 600, 9000h, -KOOPA_SPD, 0
     db 0, 0
-    ; Koopa 2 at x=248 (F800h)
-    db ETYPE_KOOPA, ESTATE_SLEEP
-    dw 0F800h, 9000h, -KOOPA_SPD, 0
+    ; Goomba 4 at x=750 (aakhir ke stairs se pehle)
+    db ETYPE_GOOMBA, ESTATE_SLEEP
+    dw 750, 9000h, -GOOMBA_SPD, 0
     db 0, 0
-    ; Unused slots 5..8
-    times (4 * ENEMY_REC_SIZE) db 0
+    ; Unused slots 7..8
+    times (2 * ENEMY_REC_SIZE) db 0
 active_enemies  times (MAX_ENEMIES * ENEMY_REC_SIZE) db 0
 
 ; ============================================================================
